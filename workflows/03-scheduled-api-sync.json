@@ -1,0 +1,592 @@
+{
+  "name": "Reference 03 - Scheduled API Sync with Checkpoint",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 */15 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300001",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH claimed AS (\n    INSERT INTO sync_checkpoints (\n        sync_name, cursor_value, last_attempt_at,\n        lease_owner, lease_expires_at, lease_generation\n    )\n    VALUES (\n        $1, '1970-01-01T00:00:00Z', clock_timestamp(),\n        $2, clock_timestamp() + interval '30 minutes', 1\n    )\n    ON CONFLICT (sync_name) DO UPDATE\n       SET last_attempt_at = clock_timestamp(),\n           lease_owner = EXCLUDED.lease_owner,\n           lease_expires_at = clock_timestamp() + interval '30 minutes',\n           lease_generation = sync_checkpoints.lease_generation + 1\n     WHERE sync_checkpoints.lease_expires_at IS NULL\n        OR sync_checkpoints.lease_expires_at <= clock_timestamp()\n    RETURNING sync_name, cursor_value, last_success_at,\n              lease_owner, lease_generation\n)\nSELECT sync_name, cursor_value, last_success_at,\n       lease_owner, lease_generation, true AS lease_acquired\n  FROM claimed\nUNION ALL\nSELECT sync_name, cursor_value, last_success_at,\n       lease_owner, lease_generation, false AS lease_acquired\n  FROM sync_checkpoints\n WHERE sync_name = $1\n   AND NOT EXISTS (SELECT 1 FROM claimed);",
+        "options": {
+          "queryReplacement": "={{ ['customer-records', $execution.id] }}"
+        }
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300002",
+      "name": "Begin Sync and Read Cursor",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        240,
+        0
+      ],
+      "onError": "stopWorkflow"
+    },
+    {
+      "parameters": {
+        "url": "https://api.example.invalid/v1/records",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "updated_after",
+              "value": "={{ $json.cursor_value }}"
+            },
+            {
+              "name": "limit",
+              "value": "500"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "page_token",
+                    "value": "={{ $response.body.next_page_token }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.has_more }}",
+              "limitPagesFetched": true,
+              "maxRequests": 20,
+              "requestInterval": 500
+            }
+          }
+        }
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300003",
+      "name": "Fetch Changed Records",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        720,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const pages = $input.all().map(item => {\n  const response = item.json ?? {};\n  return response.body && typeof response.body === 'object' ? response.body : response;\n});\nconst claim = $(\"Begin Sync and Read Cursor\").first().json;\nconst currentCursor = claim.cursor_value;\n\nif (pages.length === 0 || pages.length > 20) {\n  throw new Error('source_page_count_invalid');\n}\n\nconst pageTokens = new Set();\nconst records = [];\nlet durableCursor = null;\n\nfor (let index = 0; index < pages.length; index++) {\n  const page = pages[index];\n  if (!page || !Array.isArray(page.records) || page.records.length > 500 ||\n      typeof page.has_more !== 'boolean' ||\n      typeof page.next_cursor !== 'string' ||\n      page.next_cursor.trim().length === 0 ||\n      page.next_cursor.length > 500) {\n    throw new Error('source_contract_invalid');\n  }\n\n  if (durableCursor === null) durableCursor = page.next_cursor;\n  else if (page.next_cursor !== durableCursor) {\n    throw new Error('source_snapshot_cursor_changed_between_pages');\n  }\n\n  const isLastPage = index === pages.length - 1;\n  if (isLastPage && page.has_more) {\n    // The HTTP node reached its 20-request safety ceiling before pagination completed.\n    throw new Error('source_page_limit_reached');\n  }\n  if (!isLastPage && !page.has_more) {\n    throw new Error('source_pagination_terminated_early');\n  }\n\n  if (page.has_more) {\n    if (typeof page.next_page_token !== 'string' ||\n        page.next_page_token.trim().length === 0 ||\n        page.next_page_token.length > 1000 ||\n        pageTokens.has(page.next_page_token)) {\n      throw new Error('source_page_token_invalid_or_repeated');\n    }\n    pageTokens.add(page.next_page_token);\n  } else if (page.next_page_token !== null && page.next_page_token !== undefined) {\n    throw new Error('source_final_page_has_unexpected_token');\n  }\n\n  records.push(...page.records);\n}\n\nif (records.length > 10000) {\n  throw new Error('source_record_limit_exceeded');\n}\nif (records.length > 0 && durableCursor === currentCursor) {\n  throw new Error('source_cursor_did_not_advance');\n}\n\nconst isValidRfc3339 = value => {\n  if (typeof value !== 'string') return false;\n  const match = value.match(/^(\\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])T([01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$/);\n  if (!match) return false;\n  const year = Number(match[1]);\n  if (year < 1) return false;\n  const month = Number(match[2]);\n  const day = Number(match[3]);\n  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);\n  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];\n  return day <= daysInMonth && !Number.isNaN(Date.parse(value));\n};\n\nif (!isValidRfc3339(durableCursor) || !isValidRfc3339(currentCursor) ||\n    Date.parse(durableCursor) < Date.parse(currentCursor)) {\n  throw new Error('source_durable_cursor_invalid_or_regressed');\n}\n\nconst seenIds = new Set();\nfor (const record of records) {\n  if (!record || typeof record.id !== 'string' || record.id.trim().length === 0 ||\n      record.id !== record.id.trim() || record.id.length > 200 ||\n      typeof record.source_version !== 'number' ||\n      !Number.isSafeInteger(record.source_version) || record.source_version < 0 ||\n      !isValidRfc3339(record.updated_at) ||\n      typeof record.name !== 'string' || record.name.trim().length === 0 || record.name.length > 500 ||\n      typeof record.status !== 'string' || record.status.trim().length === 0 || record.status.length > 100 ||\n      seenIds.has(record.id)) {\n    throw new Error('source_record_invalid_or_duplicate');\n  }\n  seenIds.add(record.id);\n}\n\nreturn [{\n  json: {\n    sync_name: 'customer-records',\n    lease_owner: claim.lease_owner,\n    lease_generation: claim.lease_generation,\n    records_json: JSON.stringify(records.map(record => ({\n      id: record.id,\n      source_version: record.source_version,\n      updated_at: record.updated_at,\n      name: record.name.trim(),\n      status: record.status.trim()\n    }))),\n    next_cursor: durableCursor,\n    received_count: records.length,\n    page_count: pages.length\n  }\n}];"
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300004",
+      "name": "Validate and Serialize Page",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        -120
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH lease AS MATERIALIZED (\n    SELECT sync_name\n      FROM sync_checkpoints\n     WHERE sync_name = $2\n       AND lease_owner = $3\n       AND lease_generation = $4\n       AND lease_expires_at > clock_timestamp()\n     FOR UPDATE\n),\nincoming AS (\n    SELECT *\n      FROM jsonb_to_recordset($1::jsonb) AS r(\n          id text,\n          source_version bigint,\n          updated_at timestamptz,\n          name text,\n          status text\n      )\n),\nversion_conflicts AS MATERIALIZED (\n    SELECT count(*)::integer AS conflict_count\n      FROM incoming i\n      JOIN sync_projection p ON p.source_id = i.id\n     WHERE p.source_version = i.source_version\n       AND ROW(p.source_updated_at, p.name, p.status)\n           IS DISTINCT FROM ROW(i.updated_at, i.name, i.status)\n),\nupserted AS (\n    INSERT INTO sync_projection (\n        source_id, source_version, source_updated_at, name, status, synced_at\n    )\n    SELECT id, source_version, updated_at, name, status, clock_timestamp()\n      FROM incoming\n      CROSS JOIN lease\n      CROSS JOIN version_conflicts vc\n     WHERE vc.conflict_count = 0\n    ON CONFLICT (source_id) DO UPDATE\n       SET source_version = EXCLUDED.source_version,\n           source_updated_at = EXCLUDED.source_updated_at,\n           name = EXCLUDED.name,\n           status = EXCLUDED.status,\n           synced_at = clock_timestamp()\n     WHERE EXCLUDED.source_version > sync_projection.source_version\n    RETURNING source_id\n)\nSELECT count(upserted.source_id)::integer AS changed_rows,\n       version_conflicts.conflict_count,\n       EXISTS (SELECT 1 FROM lease) AS lease_valid\n  FROM version_conflicts\n  LEFT JOIN upserted ON true\n GROUP BY version_conflicts.conflict_count;",
+        "options": {
+          "queryReplacement": "={{ [$json.records_json, $json.sync_name, $json.lease_owner, $json.lease_generation] }}"
+        }
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300005",
+      "name": "Idempotently Upsert Records",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1200,
+        -120
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE sync_checkpoints\n   SET cursor_value = $2,\n       last_success_at = clock_timestamp(),\n       last_error_class = NULL,\n       lease_owner = NULL,\n       lease_expires_at = NULL\n WHERE sync_name = $1\n   AND lease_owner = $3\n   AND lease_generation = $4\n   AND lease_expires_at > clock_timestamp()\nRETURNING sync_name, cursor_value, last_success_at;",
+        "options": {
+          "queryReplacement": "={{ [$('Validate and Serialize Page').first().json.sync_name, $('Validate and Serialize Page').first().json.next_cursor, $('Validate and Serialize Page').first().json.lease_owner, $('Validate and Serialize Page').first().json.lease_generation] }}"
+        }
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300006",
+      "name": "Advance Cursor After Commit",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1920,
+        -120
+      ],
+      "onError": "continueErrorOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const claim = $(\"Begin Sync and Read Cursor\").first().json;\nreturn [{ json: { sync_name: 'customer-records', lease_owner: claim.lease_owner, lease_generation: claim.lease_generation, error_class: 'source_fetch_failed' } }];"
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300007",
+      "name": "Sanitize Fetch Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE sync_checkpoints\n   SET last_error_class = $2,\n       lease_owner = NULL,\n       lease_expires_at = NULL\n WHERE sync_name = $1\n   AND lease_owner = $3\n   AND lease_generation = $4\nRETURNING sync_name, last_error_class, last_attempt_at, last_success_at;",
+        "options": {
+          "queryReplacement": "={{ [$json.sync_name, $json.error_class, $json.lease_owner, $json.lease_generation] }}"
+        }
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300008",
+      "name": "Record Sync Failure",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2400,
+        160
+      ],
+      "onError": "stopWorkflow"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const claim = $(\"Begin Sync and Read Cursor\").first().json;\nreturn [{ json: { sync_name: 'customer-records', lease_owner: claim.lease_owner, lease_generation: claim.lease_generation, error_class: 'source_contract_invalid' } }];"
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300009",
+      "name": "Sanitize Contract Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const claim = $(\"Begin Sync and Read Cursor\").first().json;\nreturn [{ json: { sync_name: 'customer-records', lease_owner: claim.lease_owner, lease_generation: claim.lease_generation, error_class: 'destination_upsert_failed' } }];"
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300010",
+      "name": "Sanitize Upsert Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const claim = $(\"Begin Sync and Read Cursor\").first().json;\nreturn [{ json: { sync_name: 'customer-records', lease_owner: claim.lease_owner, lease_generation: claim.lease_generation, error_class: 'checkpoint_update_failed' } }];"
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300012",
+      "name": "Sanitize Checkpoint Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const row = $input.first()?.json ?? {};\nif (row.sync_name !== 'customer-records' || !row.last_success_at) {\n  throw new Error('checkpoint_update_missing');\n}\nreturn [{\n  json: {\n    status: 'sync_succeeded',\n    sync_name: row.sync_name,\n    cursor_value: row.cursor_value,\n    last_success_at: row.last_success_at\n  }\n}];"
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300013",
+      "name": "Verify Checkpoint Commit",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        -120
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "sync-lease-acquired-condition",
+              "leftValue": "={{ $json.lease_acquired }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "5c0c0e7e-3c2c-4e7d-a1d7-8f5c00300014",
+      "name": "Lease Acquired?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const row = $input.first()?.json ?? {};\nconst rawCount = row.conflict_count;\nconst conflictCount = typeof rawCount === 'number'\n  ? rawCount\n  : typeof rawCount === 'string' && /^\\d+$/.test(rawCount)\n    ? Number(rawCount)\n    : Number.NaN;\nconst rawChangedRows = row.changed_rows;\nconst changedRows = typeof rawChangedRows === 'number'\n  ? rawChangedRows\n  : typeof rawChangedRows === 'string' && /^\\d+$/.test(rawChangedRows)\n    ? Number(rawChangedRows)\n    : Number.NaN;\nconst leaseValid = row.lease_valid === true || row.lease_valid === 'true';\nconst guardValid = Number.isSafeInteger(conflictCount) && conflictCount >= 0 &&\n  Number.isSafeInteger(changedRows) && changedRows >= 0 && leaseValid;\nconst claim = $(\"Begin Sync and Read Cursor\").first().json;\n\nreturn [{\n  json: {\n    ...row,\n    sync_name: 'customer-records',\n    lease_owner: claim.lease_owner,\n    lease_generation: claim.lease_generation,\n    guard_passed: guardValid && conflictCount === 0,\n    error_class: !leaseValid\n      ? 'sync_lease_lost'\n      : !Number.isSafeInteger(changedRows) || changedRows < 0\n        ? 'upsert_result_invalid'\n        : !guardValid\n          ? 'source_version_guard_failed'\n          : conflictCount > 0\n            ? 'source_version_conflict'\n            : null\n  }\n}];"
+      },
+      "id": "a4d9c7f1-3d21-4a81-9f5e-000000000014",
+      "name": "Assert Source Version Consistency",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        -120
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const claim = $(\"Begin Sync and Read Cursor\").first().json;\nconst incoming = $input.first()?.json ?? {};\nconst safeClasses = new Set([\n  'sync_lease_lost',\n  'source_version_conflict',\n  'upsert_result_invalid',\n  'source_version_guard_failed'\n]);\nconst errorClass = safeClasses.has(incoming.error_class)\n  ? incoming.error_class\n  : 'source_version_guard_failed';\n\nreturn [{\n  json: {\n    sync_name: 'customer-records',\n    lease_owner: claim.lease_owner,\n    lease_generation: claim.lease_generation,\n    error_class: errorClass\n  }\n}];"
+      },
+      "id": "a4d9c7f1-3d21-4a81-9f5e-000000000015",
+      "name": "Sanitize Version Guard Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "source-version-guard-passed",
+              "leftValue": "={{ $json.guard_passed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a4d9c7f1-3d21-4a81-9f5e-000000000016",
+      "name": "Version Guard Passed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1680,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const claim = $input.first()?.json ?? {};\nreturn [{\n  json: {\n    status: 'sync_skipped_lease_held',\n    sync_name: claim.sync_name ?? 'customer-records',\n    lease_generation: claim.lease_generation ?? null,\n    message: 'Another execution currently owns the synchronization lease.'\n  }\n}];"
+      },
+      "id": "5c1c0e7e-3c2c-4e7d-a1d7-8f5c00300017",
+      "name": "Report Lease Busy",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Begin Sync and Read Cursor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Begin Sync and Read Cursor": {
+      "main": [
+        [
+          {
+            "node": "Lease Acquired?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Changed Records": {
+      "main": [
+        [
+          {
+            "node": "Validate and Serialize Page",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sanitize Fetch Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate and Serialize Page": {
+      "main": [
+        [
+          {
+            "node": "Idempotently Upsert Records",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sanitize Contract Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Idempotently Upsert Records": {
+      "main": [
+        [
+          {
+            "node": "Assert Source Version Consistency",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sanitize Upsert Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sanitize Fetch Failure": {
+      "main": [
+        [
+          {
+            "node": "Record Sync Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Advance Cursor After Commit": {
+      "main": [
+        [
+          {
+            "node": "Verify Checkpoint Commit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sanitize Checkpoint Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sanitize Contract Failure": {
+      "main": [
+        [
+          {
+            "node": "Record Sync Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sanitize Upsert Failure": {
+      "main": [
+        [
+          {
+            "node": "Record Sync Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sanitize Checkpoint Failure": {
+      "main": [
+        [
+          {
+            "node": "Record Sync Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Checkpoint Commit": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Sanitize Checkpoint Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lease Acquired?": {
+      "main": [
+        [
+          {
+            "node": "Fetch Changed Records",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Report Lease Busy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assert Source Version Consistency": {
+      "main": [
+        [
+          {
+            "node": "Version Guard Passed?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sanitize Version Guard Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Version Guard Passed?": {
+      "main": [
+        [
+          {
+            "node": "Advance Cursor After Commit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Sync Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sanitize Version Guard Failure": {
+      "main": [
+        [
+          {
+            "node": "Record Sync Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "saveManualExecutions": true,
+    "executionTimeout": 1200
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
