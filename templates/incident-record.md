@@ -1,0 +1,21 @@
+# Workflow incident record
+
+- Incident ID:
+- Severity:
+- Status: Open / Investigating / Mitigated / Resolved
+- Workflow name and ID:
+- n8n version and deployment mode:
+- Execution ID and link:
+- Detected at (UTC):
+- Resolved at (UTC):
+- Business correlation key (non-sensitive):
+- Affected external service:
+- Error class: Transient / Permanent / Ambiguous / Data-quality / Business-rule / Capacity
+- Side-effect status: Not attempted / Confirmed / Rejected / Unknown
+- Customer or business impact:
+- Evidence reviewed:
+- Operator decision:
+- Recovery or reconciliation action:
+- Final outcome:
+- Follow-up prevention work:
+- Data retention/deletion date:
