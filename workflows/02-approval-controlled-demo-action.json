@@ -1,0 +1,300 @@
+{
+  "name": "Reference 02 - Approval-Controlled Demo Action",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "reference/approval-decision",
+        "authentication": "jwtAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "4b0b0e7e-3c2c-4e7d-a1d7-8f5c00200001",
+      "name": "Approval Decision Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "4b0b0e7e-3c2c-4e7d-a1d7-8f5c00200011"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const input = $input.first()?.json ?? {};\nconst body = input.body && typeof input.body === 'object' && !Array.isArray(input.body)\n  ? input.body\n  : {};\nconst claims = input.jwtPayload ?? {};\nconst now = Math.floor(Date.now() / 1000);\n\n// Replace this example issuer with the issuer configured in the reader's own\n// identity provider. The signing key belongs in that reader's n8n JWT credential.\nconst expectedIssuer = 'https://approval-gateway.example.invalid';\nconst expectedAudience = 'n8n-approval-callback';\nconst aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];\n\nconst identityValid =\n  claims.iss === expectedIssuer &&\n  aud.includes(expectedAudience) &&\n  typeof claims.sub === 'string' &&\n  claims.sub.trim().length > 0 &&\n  claims.sub.trim().length <= 200 &&\n  typeof claims.exp === 'number' &&\n  Number.isSafeInteger(claims.exp) &&\n  claims.exp > now &&\n  typeof claims.iat === 'number' &&\n  Number.isSafeInteger(claims.iat) &&\n  claims.iat <= now + 30 &&\n  claims.exp > claims.iat &&\n  claims.exp - claims.iat <= 300 &&\n  typeof claims.scope === 'string' &&\n  claims.scope.split(/\\s+/).includes('approval:decide');\n\nif (!identityValid) {\n  return [{ json: { valid: false, http_status: 401, response_body: { error: 'unauthorized' } } }];\n}\n\nconst approvalId = typeof body.approval_id === 'string' ? body.approval_id.trim() : '';\nconst decision = body.decision;\nconst reason = body.reason === undefined ? '' : body.reason;\n\nif (\n  !approvalId ||\n  approvalId.length > 200 ||\n  !['approved', 'rejected'].includes(decision) ||\n  typeof reason !== 'string' ||\n  reason.length > 1000\n) {\n  return [{ json: { valid: false, http_status: 400, response_body: { error: 'invalid_approval_request' } } }];\n}\n\nif (claims.approval_id !== approvalId) {\n  return [{ json: { valid: false, http_status: 403, response_body: { error: 'approval_token_not_bound_to_request' } } }];\n}\n\nreturn [{\n  json: {\n    valid: true,\n    approval_id: approvalId,\n    decision,\n    actor_id: claims.sub.trim(),\n    reason\n  }\n}];"
+      },
+      "id": "4b0b0e7e-3c2c-4e7d-a1d7-8f5c00200002",
+      "name": "Verify Claims and Decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "approval-valid-condition",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "4b0b0e7e-3c2c-4e7d-a1d7-8f5c00200003",
+      "name": "Trusted Decision?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT outcome, result_operation_key, result_reference FROM public.apply_demo_approval($1, $2, $3, $4);",
+        "options": {
+          "queryReplacement": "={{ [$json.approval_id, $json.decision, $json.actor_id, $json.reason] }}"
+        }
+      },
+      "id": "4b0b0e7e-3c2c-4e7d-a1d7-8f5c00200004",
+      "name": "Authorize and Apply Demo Effect",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        720,
+        -120
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const row = $input.first()?.json ?? {};\nconst outcome = row.outcome ?? 'not_processed';\n\nconst map = {\n  executed: [200, { status: 'executed', operation_key: row.result_operation_key, destination_reference: row.result_reference }],\n  rejected: [200, { status: 'rejected', operation_key: row.result_operation_key }],\n  not_authorized: [403, { error: 'approver_not_authorized' }],\n  not_found: [404, { error: 'approval_not_found' }],\n  expired_or_not_pending: [409, { error: 'approval_expired_or_already_decided' }],\n  invalid_decision: [400, { error: 'invalid_decision' }]\n};\n\nconst [httpStatus, responseBody] = map[outcome] ?? [409, { error: 'approval_not_processed' }];\nreturn [{ json: { http_status: httpStatus, response_body: responseBody } }];"
+      },
+      "id": "4b0b0e7e-3c2c-4e7d-a1d7-8f5c00200005",
+      "name": "Build Approval Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        -120
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.response_body }}",
+        "options": {
+          "responseCode": "={{ $json.http_status }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "4b0b0e7e-3c2c-4e7d-a1d7-8f5c00200006",
+      "name": "Respond with Approval Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1200,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.response_body }}",
+        "options": {
+          "responseCode": "={{ $json.http_status }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "4b0b0e7e-3c2c-4e7d-a1d7-8f5c00200007",
+      "name": "Respond Validation or Authorization Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        720,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'approval_storage_unavailable' } }}",
+        "options": {
+          "responseCode": 503,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "4b0b0e7e-3c2c-4e7d-a1d7-8f5c00200008",
+      "name": "Respond 503 Database Failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1200,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'internal_processing_error' } }}",
+        "options": {
+          "responseCode": 500,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "4b0b0e7e-3c2c-4e7d-a1d7-8f5c00200009",
+      "name": "Respond 500 Internal Processing Failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1440,
+        360
+      ]
+    }
+  ],
+  "connections": {
+    "Approval Decision Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Claims and Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Claims and Decision": {
+      "main": [
+        [
+          {
+            "node": "Trusted Decision?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 500 Internal Processing Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trusted Decision?": {
+      "main": [
+        [
+          {
+            "node": "Authorize and Apply Demo Effect",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Validation or Authorization Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Authorize and Apply Demo Effect": {
+      "main": [
+        [
+          {
+            "node": "Build Approval Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 503 Database Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Approval Result": {
+      "main": [
+        [
+          {
+            "node": "Respond with Approval Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 500 Internal Processing Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
