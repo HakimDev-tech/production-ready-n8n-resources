@@ -1,0 +1,311 @@
+{
+  "name": "Reference 01 - Idempotent Lead Intake",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "reference/lead-intake",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": false
+        }
+      },
+      "id": "3a0a0e7e-3c2c-4e7d-a1d7-8f5c00100001",
+      "name": "Lead Intake Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "3a0a0e7e-3c2c-4e7d-a1d7-8f5c00100011"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\nconst body = $input.first()?.json?.body ?? {};\n\nconst eventId = typeof body.event_id === 'string' ? body.event_id.trim() : '';\nconst email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';\nconst company = typeof body.company === 'string' ? body.company.trim() : '';\nconst source = body.source === undefined ? 'unspecified' :\n  typeof body.source === 'string' ? body.source.trim() : null;\n\nconst valid =\n  eventId.length > 0 && eventId.length <= 200 &&\n  email.length <= 254 && /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) &&\n  company.length > 0 && company.length <= 200 &&\n  typeof source === 'string' && source.length > 0 && source.length <= 100;\n\nif (!valid) {\n  return [{\n    json: {\n      valid: false,\n      http_status: 400,\n      response_body: { error: 'validation_error', message: 'event_id, email, company, and optional source must satisfy the validation rules.' }\n    }\n  }];\n}\n\nconst canonical = JSON.stringify({ email, company, source });\nconst payloadHash = crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');\n\nreturn [{\n  json: {\n    valid: true,\n    event_id: eventId,\n    email,\n    company,\n    source,\n    payload_hash: payloadHash,\n    normalized_payload: canonical\n  }\n}];"
+      },
+      "id": "3a0a0e7e-3c2c-4e7d-a1d7-8f5c00100002",
+      "name": "Validate and Fingerprint",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "lead-valid-condition",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "3a0a0e7e-3c2c-4e7d-a1d7-8f5c00100003",
+      "name": "Request Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO lead_intake_events (\n    event_id, payload_hash, email, company, normalized_payload\n)\nVALUES ($1, $2, $3, $4, $5::jsonb)\nON CONFLICT (event_id) DO UPDATE\n   SET last_seen_at = clock_timestamp()\n WHERE lead_intake_events.payload_hash = EXCLUDED.payload_hash\nRETURNING event_id, payload_hash;",
+        "options": {
+          "queryReplacement": "={{ [$json.event_id, $json.payload_hash, $json.email, $json.company, $json.normalized_payload] }}"
+        }
+      },
+      "id": "3a0a0e7e-3c2c-4e7d-a1d7-8f5c00100004",
+      "name": "Reserve Event in PostgreSQL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        720,
+        -120
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const row = $input.first()?.json ?? {};\nif (typeof row.event_id !== 'string') {\n  return [{\n    json: {\n      http_status: 409,\n      response_body: { error: 'event_id_payload_conflict', message: 'This event identifier was previously used with a different normalized payload.' }\n    }\n  }];\n}\nreturn [{\n  json: {\n    http_status: 202,\n    response_body: { status: 'accepted_or_duplicate', event_id: row.event_id }\n  }\n}];"
+      },
+      "id": "3a0a0e7e-3c2c-4e7d-a1d7-8f5c00100005",
+      "name": "Build Intake Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        -120
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.response_body }}",
+        "options": {
+          "responseCode": "={{ $json.http_status }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "3a0a0e7e-3c2c-4e7d-a1d7-8f5c00100006",
+      "name": "Respond with Intake Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1200,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'intake_storage_unavailable', message: 'The event could not be durably accepted. Retry with the same event_id.' } }}",
+        "options": {
+          "responseCode": 503,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "3a0a0e7e-3c2c-4e7d-a1d7-8f5c00100008",
+      "name": "Respond 503 Storage Failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1200,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'internal_processing_error' } }}",
+        "options": {
+          "responseCode": 500,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          }
+        }
+      },
+      "id": "3a0a0e7e-3c2c-4e7d-a1d7-8f5c00100009",
+      "name": "Respond 500 Internal Processing Failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1440,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{\n  json: {\n    http_status: 400,\n    response_body: {\n      error: 'validation_error',\n      message: 'event_id, email, company, and optional source must satisfy the validation rules.'\n    }\n  }\n}];"
+      },
+      "id": "3a0a0e7e-3c2c-4e7d-a1d7-8f5c00100010",
+      "name": "Build Validation Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        160
+      ],
+      "onError": "continueErrorOutput"
+    }
+  ],
+  "connections": {
+    "Lead Intake Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate and Fingerprint",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate and Fingerprint": {
+      "main": [
+        [
+          {
+            "node": "Request Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 500 Internal Processing Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Valid?": {
+      "main": [
+        [
+          {
+            "node": "Reserve Event in PostgreSQL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Validation Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reserve Event in PostgreSQL": {
+      "main": [
+        [
+          {
+            "node": "Build Intake Response",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 503 Storage Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Intake Response": {
+      "main": [
+        [
+          {
+            "node": "Respond with Intake Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 500 Internal Processing Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Validation Response": {
+      "main": [
+        [
+          {
+            "node": "Respond with Intake Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 500 Internal Processing Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
